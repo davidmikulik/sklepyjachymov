@@ -145,7 +145,10 @@ module.exports = async function handler(req, res) {
 
     let archived = [];
     try {
-        archived = [...new Set(await redis(['LRANGE', REDIS_KEY, 0, ARCHIVE_SIZE - 1]) || [])];
+        // z přeformulovaných kopií téhož faktu zůstane jen nejnovější
+        for (const text of await redis(['LRANGE', REDIS_KEY, 0, ARCHIVE_SIZE - 1]) || []) {
+            if (!isRepeat(text, archived)) archived.push(text);
+        }
     } catch (e) {
         errors.push('Archiv: ' + e.message);
     }
