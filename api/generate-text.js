@@ -21,6 +21,14 @@ const REDIS_URL = REDIS_URL_VAR && process.env[REDIS_URL_VAR];
 const REDIS_TOKEN = REDIS_TOKEN_VAR && process.env[REDIS_TOKEN_VAR];
 const REDIS_KEY = 'jachymov:fakta';   // nový archiv po změně promptu z vtipů na fakta
 const ARCHIVE_SIZE = 200;
+const RECENT_COUNT = 30;   // kolik posledních faktů se posílá modelu, aby je neopakoval
+
+const TOPICS = [
+    'těžba stříbra', 'ražba tolarů', 'uran a radium', 'radonové lázně', 'hornické zvyky', 'štoly a doly',
+    'městská architektura', 'kostely a kaple', 'osobnosti města', 'latinská škola a knihovna', 'řemesla a krajky',
+    'železnice a lanovka', 'Klínovec a okolní vrchy', 'zaniklé obce', 'příroda a rašeliniště', 'počasí a zimy',
+    'požáry a pohromy', 'pracovní tábory 50. let', 'okolní města Krušných hor', 'geologie a minerály',
+];
 
 // prompt.md a hlasky.json se do funkce přibalují přes "includeFiles" ve vercel.json
 function readBundled(name) {
@@ -45,6 +53,27 @@ function seedJokes() {
 }
 
 const pick = list => list[Math.floor(Math.random() * list.length)];
+
+const wordSet = text => new Set(text.toLowerCase().replace(/https?:\/\/\S+/g, ' ').match(/[\p{L}\d]{4,}/gu) || []);
+
+// Stejný nebo jen lehce přeformulovaný fakt: společná většina slov kratšího z textů
+function isRepeat(text, recent) {
+    const a = wordSet(text);
+    return recent.some(other => {
+        const b = wordSet(other);
+        const smaller = Math.min(a.size, b.size);
+        if (!smaller) return text.trim() === other.trim();
+        return [...a].filter(w => b.has(w)).length / smaller >= 0.6;
+    });
+}
+
+function buildPrompt(basePrompt, recent) {
+    let prompt = `${basePrompt}\n\nTentokrát zvol téma: ${pick(TOPICS)}. Pokud k němu ve zdrojích nic není, vyber jiné téma, které ve zdrojích je.`;
+    if (recent.length) {
+        prompt += '\n\nTyto fakty už zazněly, neopakuj je ani jinými slovy:\n' + recent.map(t => '- ' + t.replace(/\s+/g, ' ').slice(0, 300)).join('\n');
+    }
+    return prompt;
+}
 
 async function redis(command) {
     if (!REDIS_URL || !REDIS_TOKEN) return null;
@@ -114,12 +143,28 @@ module.exports = async function handler(req, res) {
     const basePrompt = loadPrompt();
     const errors = [];
 
+    let archived = [];
+    try {
+        // z přeformulovaných kopií téhož faktu zůstane jen nejnovější
+        for (const text of await redis(['LRANGE', REDIS_KEY, 0, ARCHIVE_SIZE - 1]) || []) {
+            if (!isRepeat(text, archived)) archived.push(text);
+        }
+    } catch (e) {
+        errors.push('Archiv: ' + e.message);
+    }
+    const recent = archived.slice(0, RECENT_COUNT);
+
     if (basePrompt) {
-        const prompt = basePrompt + '\n\nID: ' + Date.now().toString(36) + Math.random().toString(36).slice(2);
         for (const ask of [askGemini, askMistral]) {
             try {
-                const text = await ask(prompt);
+                let text = await ask(buildPrompt(basePrompt, recent));
                 if (!text) continue;
+                // zopakovaný fakt: jeden další pokus s jiným tématem
+                if (isRepeat(text, recent)) text = await ask(buildPrompt(basePrompt, [text, ...recent]));
+                if (isRepeat(text, recent)) {
+                    errors.push('AI opakuje už použitý fakt');
+                    continue;
+                }
                 // uložit do archivu (chyba archivu nesmí shodit odpověď)
                 try {
                     await redis(['LPUSH', REDIS_KEY, text]);
@@ -139,15 +184,10 @@ module.exports = async function handler(req, res) {
     }
     if (errors.length) console.warn('AI hláška nedostupná:', errors.join(' | '));
 
-    // záloha: uložená hláška z archivu, jinak ze sady v repozitáři
-    try {
-        const archived = await redis(['LRANGE', REDIS_KEY, 0, ARCHIVE_SIZE - 1]);
-        if (Array.isArray(archived) && archived.length) {
-            res.setHeader('X-Hlaska-Source', 'archiv');
-            return res.status(200).send(pick(archived));
-        }
-    } catch (e) {
-        errors.push('Archiv: ' + e.message);
+    // záloha: fakt z archivu, jinak ze sady v repozitáři
+    if (archived.length) {
+        res.setHeader('X-Hlaska-Source', 'archiv');
+        return res.status(200).send(pick(archived));
     }
     const seed = seedJokes();
     if (seed.length) {

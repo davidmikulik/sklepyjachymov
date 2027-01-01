@@ -1,7 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
-    "api/generate-text.js": { "includeFiles": "{prompt.md,hlasky.json}" }
+    "api/generate-text.js": { "includeFiles": "{prompt.md,hlasky.json}", "maxDuration": 60 }
   },
   "rewrites": [
     { "source": "/", "destination": "/sklepyjachymov.html" },
