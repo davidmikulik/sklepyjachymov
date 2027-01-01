@@ -67,8 +67,11 @@ function isRepeat(text, recent) {
     });
 }
 
+// Model místo samotného faktu vysvětluje, proč nenašel zadané téma
+const isComment = text => /vzhledem k tomu, že|uvádím|(vybrané|zadané|uvedené|dostupné) zdroje ne/i.test(text);
+
 function buildPrompt(basePrompt, recent) {
-    let prompt = `${basePrompt}\n\nTentokrát zvol téma: ${pick(TOPICS)}. Pokud k němu ve zdrojích nic není, vyber jiné téma, které ve zdrojích je.`;
+    let prompt = `${basePrompt}\n\nTentokrát zvol téma: ${pick(TOPICS)}. Pokud k němu ve zdrojích nic není, mlčky vyber jiné, které ve zdrojích je. Odpověz jen samotnou větou s faktem a zdrojem; výběr tématu ani zdroje nekomentuj.`;
     if (recent.length) {
         prompt += '\n\nTyto fakty už zazněly, neopakuj je ani jinými slovy:\n' + recent.map(t => '- ' + t.replace(/\s+/g, ' ').slice(0, 300)).join('\n');
     }
@@ -147,7 +150,7 @@ module.exports = async function handler(req, res) {
     try {
         // z přeformulovaných kopií téhož faktu zůstane jen nejnovější
         for (const text of await redis(['LRANGE', REDIS_KEY, 0, ARCHIVE_SIZE - 1]) || []) {
-            if (!isRepeat(text, archived)) archived.push(text);
+            if (!isComment(text) && !isRepeat(text, archived)) archived.push(text);
         }
     } catch (e) {
         errors.push('Archiv: ' + e.message);
@@ -159,10 +162,11 @@ module.exports = async function handler(req, res) {
             try {
                 let text = await ask(buildPrompt(basePrompt, recent));
                 if (!text) continue;
-                // zopakovaný fakt: jeden další pokus s jiným tématem
-                if (isRepeat(text, recent)) text = await ask(buildPrompt(basePrompt, [text, ...recent]));
-                if (isRepeat(text, recent)) {
-                    errors.push('AI opakuje už použitý fakt');
+                // zopakovaný fakt nebo komentář: jeden další pokus s jiným tématem
+                const rejected = t => isComment(t) || isRepeat(t, recent);
+                if (rejected(text)) text = await ask(buildPrompt(basePrompt, [text, ...recent]));
+                if (rejected(text)) {
+                    errors.push('AI opakuje už použitý fakt nebo komentuje zdroje');
                     continue;
                 }
                 // uložit do archivu (chyba archivu nesmí shodit odpověď)
